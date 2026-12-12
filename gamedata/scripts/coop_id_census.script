@@ -8,32 +8,31 @@
 
 	  [coop-mods] [ids] 41237 of 65535 ids in use (24298 free, 62.9%), highest 58811, leased here 12, 1 scan(s)
 
-	and a "!" line when fewer than WARN_FREE are free. The count is spread over frames (SLICE ids an update), so it costs
-	no hitch; a full count every EVERY_MS, the first FIRST_MS after the world entry. Every process, every mode.
+	and a "!" line when fewer than WARN_FREE are free. The count is spread over ticks of coop_route.every (SLICE ids a
+	tick), so it costs no hitch; a full count every EVERY_MS, the first FIRST_MS after the first tick. Every process, every
+	mode.
 
-	Console / Lua: coop_id_census.log_now() writes the next count at once; brief() is the last count for other log lines
-	(", ids 41237 used / 24298 free" or ""), last() -> used, free, highest, at (ms) or nil.
+	brief() is the last count for other log lines (", ids 41237 used / 24298 free" or ""), last() -> used, free, highest,
+	at (ms) or nil.
 --]]
 
 local api = rawget(_G, "coop") -- engine namespace, nil on an exe without co-op
-local type, pcall, tostring, string_format = type, pcall, tostring, string.format
+local core = coop_mods_core
+local type, pcall, string_format = type, pcall, string.format
 
 local MAX_ID = 65534       -- the highest id; 65535 is the engine's "no object"
 local TOTAL = MAX_ID + 1
-local SLICE = 2048         -- ids looked at in one update (about 32 updates a count)
-local FIRST_MS = 30000     -- after the world entry: the world has settled
+local SLICE = 2048         -- ids looked at in one tick (32 ticks a count)
+local TICK_MS = 50         -- a tick of coop_route.every: a count takes about 1.6 s
+local FIRST_MS = 30000     -- after the first tick: the world has settled
 local EVERY_MS = 300000    -- a count every 5 min
 local WARN_FREE = 4096     -- fewer free ids than this: a "!" line
 
-local scan = nil           -- the count in progress: { next = id, used, highest, forced }
+-- the count in progress (scalars: a tick makes no table)
+local scanning, scan_next, scan_used, scan_highest = false, 0, 0, 0
 local result = nil         -- the last count: { used, free, highest, at }
 local due = nil            -- when the next count starts
 local scans = 0
-
-local function log(fmt, ...)
-	if coop_mods_core and coop_mods_core.log then return coop_mods_core.log("ids", fmt, ...) end
-	printf("[coop-mods] [ids] " .. fmt, ...)
-end
 
 local function leased()
 	local f = api and api.lease_ids
@@ -46,54 +45,46 @@ local function write(r)
 	local l = leased()
 	local line = string_format("%d of %d ids in use (%d free, %.1f%%), highest %d%s, %d scan(s)", r.used, TOTAL, r.free,
 		r.used * 100 / TOTAL, r.highest, l and (", leased here " .. l) or "", scans)
-	if r.free < WARN_FREE then log("! %s: the pool is nearly full", line) else log("%s", line) end
+	if r.free < WARN_FREE then core.log("ids", "! %s: the pool is nearly full", line) else core.log("ids", "%s", line) end
 end
 
 local function step(now)
 	local sim = alife and alife()
-	if not sim then scan = nil return end
-	local last = scan.next + SLICE - 1
+	if not sim then scanning = false return end
+	local last = scan_next + SLICE - 1
 	if last > MAX_ID then last = MAX_ID end
-	local used, highest = scan.used, scan.highest
-	for i = scan.next, last do
+	local used, highest = scan_used, scan_highest
+	for i = scan_next, last do
 		if sim:object(i) ~= nil then
 			used = used + 1
 			highest = i
 		end
 	end
-	scan.used, scan.highest, scan.next = used, highest, last + 1
-	if scan.next > MAX_ID then
+	scan_used, scan_highest, scan_next = used, highest, last + 1
+	if scan_next > MAX_ID then
 		scans = scans + 1
-		result = { used = used, free = TOTAL - used, highest = highest, at = now }
-		scan = nil
+		result = { used = used, free = TOTAL - used, highest = highest, at = now } -- once a count, not a tick
+		scanning = false
 		write(result)
 	end
 end
 
-local function on_update()
+local function tick()
 	local now = time_global()
-	if scan then
+	if scanning then
 		local ok, e = pcall(step, now)
 		if not ok then
-			scan = nil
-			log("! count failed: %s", tostring(e))
+			scanning = false
+			core.log("ids", "! count failed: %s", tostring(e))
 		end
 		return
 	end
-	if due and now >= due then
+	if due == nil then
+		due = now + FIRST_MS
+	elseif now >= due then
 		due = now + EVERY_MS
-		scan = { next = 0, used = 0, highest = 0 }
+		scanning, scan_next, scan_used, scan_highest = true, 0, 0, 0
 	end
-end
-
-local function on_first_update()
-	due = time_global() + FIRST_MS
-	scan = nil
-end
-
--- The next count starts at once (console: coop_id_census.log_now()).
-function log_now()
-	scan = { next = 0, used = 0, highest = 0 }
 end
 
 function last()
@@ -107,10 +98,8 @@ function brief()
 	return string_format(", ids %d used / %d free", result.used, result.free)
 end
 
--- on_game_start must not throw: axr_main runs every script's on_game_start in one unprotected loop.
+-- on_game_start must not throw: axr_main runs every script's on_game_start in one unprotected loop. coop_route.every
+-- checks its arguments and returns false, it does not throw.
 function on_game_start()
-	pcall(function()
-		RegisterScriptCallback("actor_on_first_update", on_first_update)
-		RegisterScriptCallback("actor_on_update", on_update)
-	end)
+	coop_route.every(TICK_MS, tick)
 end

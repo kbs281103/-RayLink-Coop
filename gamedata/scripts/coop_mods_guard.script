@@ -293,7 +293,7 @@ stats.fits_stale = 0
 -- of another kind and released it: a random item vanished at a scope or kit change. An id counts only with its section.
 
 local function se_section(se)
-	local ok, s = pcall(function() return se:section_name() end)
+	local ok, s = pcall(se.section_name, se)
 	return ok and type(s) == "string" and s or nil
 end
 
