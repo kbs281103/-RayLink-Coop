@@ -281,19 +281,50 @@ local TXT_FIT_WAIT = { "st_coop_guard_fit_wait", "Co-op: this addon is being fit
 local TXT_FIT_REFUSED = { "st_coop_guard_fit_refused",
 	"Co-op: the host did not accept the change, the weapon is as it was and the addon stays with you." }
 stats.fits, stats.fits_done, stats.fits_refused, stats.fit_waits = 0, 0, 0, 0
-local fits = {} -- addon id -> { clone = id, source = id, at = ms, sec = the addon's section }
+-- addon id -> { clone = id, source = id, at = ms, sec = the addon's section, owner = actor id,
+--               source_sec, clone_sec = the sections those ids had when the fit was made }
+local fits = {}
+stats.fits_stale = 0
 
--- true / false; nil when this machine cannot tell (no ALife now)
-local function in_world(id)
-	local ok, se = pcall(function() return alife():object(id) end)
-	if not ok then return nil end
-	return se ~= nil
+-- RL-026: ids are reused. The engine's generator (id_generator.h) gives a freed id out again, and the fuller the world
+-- (a mid-game GAMMA save holds tens of thousands of objects) the sooner a freed id comes back. A fit waits up to
+-- FIT_WAIT_MS for the host; meanwhile the held addon can leave by another way (an engine attach, a sale, a craft) and its
+-- id can be given to any new object, and the source / clone ids too. A bare id lookup then saw "the addon" in an object
+-- of another kind and released it: a random item vanished at a scope or kit change. An id counts only with its section.
+
+local function se_section(se)
+	local ok, s = pcall(function() return se:section_name() end)
+	return ok and type(s) == "string" and s or nil
 end
 
+-- true / false; nil when this machine cannot tell (no ALife now). With `sec`: an object of another section under the
+-- id is not this one (the id was freed and given out again), so false.
+local function in_world(id, sec)
+	local ok, se = pcall(function() return alife():object(id) end)
+	if not ok then return nil end
+	if se == nil then return false end
+	if sec ~= nil then
+		local s = se_section(se)
+		if s ~= nil and s ~= sec then return false end
+	end
+	return true
+end
+
+-- Releases the held addon only while the id is still that addon in the player's hands. Anything else under the id is
+-- left alone and logged: the addon left by another way and its id belongs to another object now.
 local function release_fitted(id, f)
 	local ok, e = pcall(function()
 		local se = alife():object(id)
-		if se then alife_release(se) end
+		if not se then return end
+		local s = se_section(se)
+		local pid = se.parent_id
+		if s ~= f.sec or (f.owner ~= nil and pid ~= f.owner) then
+			stats.fits_stale = stats.fits_stale + 1
+			core.log("guard", "RL-026: fitted %s %d not released: the id now holds [%s] (holder %s, expected %s)%s",
+				tostring(f.sec), id, tostring(s), tostring(pid), tostring(f.owner), coop_id_census and coop_id_census.brief() or "")
+			return
+		end
+		alife_release(se)
 	end)
 	if not ok then core.report("guard", "release of the fitted " .. f.sec, e) end
 end
@@ -304,7 +335,7 @@ local function fit_tick(now)
 		if not id_waiting(f.clone) then
 			-- the old weapon first: the host releases it only with the clone it made, which may be gone already (a sight
 			-- on it at once: replaced by its own clone)
-			local source_here, clone_here = in_world(f.source), in_world(f.clone)
+			local source_here, clone_here = in_world(f.source, f.source_sec), in_world(f.clone, f.clone_sec)
 			if source_here == false or (clone_here == true and now - f.at >= FIT_WAIT_MS) then
 				fits[id] = nil
 				stats.fits_done = stats.fits_done + 1
@@ -333,17 +364,29 @@ local function fit_after_answer(orig)
 		if not (core.live_player_mirror() and addon ~= nil and type(real_clone) == "function" and type(real_release) == "function") then
 			return orig(item, weapon, ...)
 		end
-		local made, held
+		local made, held, bad
 		rawset(_G, "alife_clone_weapon", function(se, ...)
 			local new = real_clone(se, ...)
 			local id = new ~= nil and id_of(new) or nil
 			local source = id_of(se)
-			if made == nil and id ~= nil and id ~= NO_ID and source ~= nil then made = { clone = id, source = source } end
+			if made == nil and id ~= nil and id ~= NO_ID and source ~= nil then
+				made = { clone = id, source = source, source_sec = se_section(se), clone_sec = se_section(new) }
+			elseif new ~= nil and made == nil then
+				-- RL-026: a clone without a usable id (65535: no id was free / leased for it) is no weapon; the addon
+				-- must not be used up for it
+				bad = true
+			end
 			return new
 		end)
 		rawset(_G, "alife_release", function(obj, ...)
 			if made ~= nil and not held and id_of(obj) == addon then
 				held = true -- released by fit_tick after the host's answer
+				return
+			end
+			if bad and made == nil and id_of(obj) == addon then
+				core.log("guard", "RL-026: %s %d kept: its weapon's clone got no valid id%s", tostring(section_of(item)), addon,
+					coop_id_census and coop_id_census.brief() or "")
+				tell(TXT_FIT_REFUSED)
 				return
 			end
 			return real_release(obj, ...)
@@ -352,7 +395,8 @@ local function fit_after_answer(orig)
 		rawset(_G, "alife_clone_weapon", real_clone)
 		rawset(_G, "alife_release", real_release)
 		if held then
-			fits[addon] = { clone = made.clone, source = made.source, at = time_global(), sec = section_of(item) or "addon" }
+			fits[addon] = { clone = made.clone, source = made.source, at = time_global(), sec = section_of(item) or "addon",
+				owner = db.actor and db.actor:id() or nil, source_sec = made.source_sec, clone_sec = made.clone_sec }
 			stats.fits = stats.fits + 1
 		end
 		if not res[1] then error(res[2], 0) end
@@ -989,11 +1033,11 @@ local function status()
 		if g.n > 0 then on[#on + 1] = g.label .. (g.n > 1 and ("x" .. g.n) or "") end
 	end
 	return string.format("scope swaps refused %d, done with leased ids %d (%d ids now), addons used up after the host's "
-		.. "answer %d (used up %d, kept on a refusal %d, refits refused %d), conditions carried %d, "
+		.. "answer %d (used up %d, kept on a refusal %d, refits refused %d, stale ids left alone %d), conditions carried %d, "
 		.. "container creates deferred %d (failed %d), crafting windows kept open %d (closed %d, actions refused while "
 		.. "the host was taking the ingredients %d), af_inspect timeouts %d (late items "
 		.. "released %d) | guarding: %s",
-		stats.refused, stats.swaps, lease_ids(), stats.fits, stats.fits_done, stats.fits_refused, stats.fit_waits, stats.cond,
+		stats.refused, stats.swaps, lease_ids(), stats.fits, stats.fits_done, stats.fits_refused, stats.fit_waits, stats.fits_stale, stats.cond,
 		stats.deferred, stats.failed, stats.kept, stats.closed, stats.settling_refused, stats.inspect_timeouts,
 		stats.late_released, #on > 0 and table.concat(on, ", ") or "nothing yet (a client installs at its first update)")
 end

@@ -485,7 +485,9 @@ local function item_tool(item)
 end
 
 -- The detached gun (or the clone that replaced it) goes back to the box or body once the host made it.
-local function give_back(ids, cid)
+-- RL-026: `secs` (id -> section when the job ran): an id that holds another section now was freed and given to another
+-- object meanwhile (the gun swapped for its clone), and that object is not moved.
+local function give_back(ids, cid, secs)
 	local key = "back_" .. tostring(ids[1])
 	local deadline = time_global() + BACK_WAIT_MS
 	TK.backs[key] = cid
@@ -501,6 +503,11 @@ local function give_back(ids, cid)
 		if not (cont and db.actor) then return done() end -- the body is gone: the gun stays in the bag
 		for _, wid in ipairs(ids) do
 			local w = type(wid) == "number" and level.object_by_id(wid)
+			local want = secs and secs[wid]
+			if w and want and w:section() ~= want then
+				core.log("items", "RL-026: give back skips id %d: it holds [%s] now, not [%s]", wid, tostring(w:section()), want)
+				w = nil
+			end
 			if w and core.actor_carries(wid) and in_bag(w) then
 				local lw = api and api.lease_waiting
 				local ok, waiting = pcall(function() return lw and lw(wid) end)
@@ -546,7 +553,14 @@ local function take_wait(id)
 				end
 				if clone then table.insert(back, 1, clone) end
 			end
-			if job.back and not job.final then give_back(back, job.cid) end -- a gun taken apart is not given back
+			if job.back and not job.final then -- a gun taken apart is not given back
+				local secs = {}
+				for _, bid in ipairs(back) do
+					local o = level.object_by_id(bid)
+					if o then secs[bid] = o:section() end
+				end
+				give_back(back, job.cid, secs)
+			end
 			return true
 		end
 		job.in_bag = nil
